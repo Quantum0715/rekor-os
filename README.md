@@ -1,5 +1,9 @@
 <div align="center">
 
+<img src="public/assets/aistudio/Rekor_OS_Cybersecurity_Banner_f641a894.png" alt="Rekor/OS Banner — Detect | Track | Analyse" width="100%" />
+
+<br/>
+
 # Rekor/OS
 
 ### Browser-Based Multi-Object Detection & Tracking Workspace
