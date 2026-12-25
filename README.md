@@ -77,53 +77,82 @@ Under the hood, Rekor/OS runs **YOLOv10 ONNX** object detection models (`onnx-co
 
 ## Workflow
 
-Rekor/OS follows a deterministic, client-side pipeline from video ingestion to visual review and export:
+Rekor/OS runs a complete, zero-backend computer vision pipeline inside your browser—from video capture or upload to YOLOv10 inference, IoU tracking, and export.
+
+### End-to-End System Flow
 
 ```mermaid
-flowchart LR
-    A["1. Input Source<br/>Upload · Live Camera · Record"] --> B["2. Hardware Probe & Model Load<br/>WebGPU (yolov10s/n) or WASM (fp32/q8)"]
-    B --> C["3. Frame Sampling & Inference<br/>Offscreen Canvas · 640×640 · YOLOv10 ONNX"]
-    C --> D["4. Multi-Object Association<br/>IoU Matching · Label Voting · Box Smoothing"]
-    D --> E["5. Review & Export<br/>Side-by-Side Playback · WEBM · JSON · PNG"]
+flowchart TD
+    Start["Home Session Chooser (/)"] -->|"Upload Video (MP4 / MOV / WEBM)"| Store["In-Memory File Handoff (trackerStore)"]
+    Start -->|"Record Live Clip (/record)"| Rec["MediaRecorder Capture & Preview"]
+    Rec -->|"Track / Detect"| Store
+    Start -->|"Live Camera (/live)"| LiveCam["getUserMedia Stream"]
+
+    Store --> TrackPage["Tracking Workspace (/track)"]
+    Start -.->|"Background Idle Preload"| Probe
+
+    TrackPage --> Probe["Hardware Probe & Model Loader (detector.ts)"]
+    LiveCam --> Probe
+
+    Probe -->|"WebGPU (Capable Device)"| M1["onnx-community/yolov10s (fp32)"]
+    Probe -->|"WebGPU (Low-End Device)"| M2["onnx-community/yolov10n (fp32)"]
+    Probe -->|"CPU / No WebGPU Fallback"| M3["onnx-community/yolov10n (WASM fp32 / q8)"]
+
+    M1 & M2 & M3 -->|"Warm-up 640×640 Pass"| ModeSplit{"Execution Mode"}
+
+    ModeSplit -->|"Offline Clip (/track)"| Sample["Seek & Sample Frames<br/>(WebGPU: ≤240 frames @ 0.2s+ · WASM: ≤60 frames @ 0.5s+)"]
+    ModeSplit -->|"Real-Time Stream (/live)"| DualLoop["Decoupled Dual Loops<br/>(rAF 30 FPS Render Loop + Async Inference Loop)"]
+
+    Sample --> Infer["YOLOv10 Forward Pass (640×640)"]
+    DualLoop --> Infer
+
+    Infer -->|"Raw Boxes + Scores + Labels"| Tracker["IoU Multi-Object Tracker (tracker.ts)<br/>1. Pairwise IoU Greedy Match<br/>2. Exponential Box & Score Smoothing<br/>3. Rolling Majority-Vote Label Stabilization<br/>4. Short-Dropout Coasting"]
+
+    Tracker -->|"Offline Output (/track)"| Review["Side-by-Side Original vs. Tracked Review<br/>+ Linear Box Interpolation"]
+    Tracker -->|"Live Output (/live)"| LiveHUD["Live Annotated Canvas + FPS / OBJ HUD"]
+
+    Review --> Export1["Export Annotated Video (.webm) & JSON Report (.json)"]
+    LiveHUD --> Export2["Capture Still (.png) & Record Annotated Feed (.webm)"]
 ```
 
-### Step-by-Step Pipeline
+### Detailed Pipeline Stages
 
-1. **Input Selection & Model Preloading**
-   - From the home workspace (`/`), choose **Upload Video** or **Start Live Video Detection** (`Live Camera` or `Record & Upload`).
-   - Selecting a file or live option immediately triggers `preloadDetector()` during browser idle time so the model downloads in the background before processing begins.
+#### 1. Session Selection & Background Preloading
+- Users start on `/` (`VideoUpload`), choosing either **Upload Video** (up to `500 MB`) or **Start Live Video Detection** (`/live` or `/record`).
+- Selecting an input triggers `preloadDetector()` during browser idle time so model weights begin downloading and caching in the background before processing starts.
 
-2. **Hardware Detection & Model Initialization**
-   - `loadDetector()` checks `navigator.gpu`, device memory, and CPU core count to pick the fastest compatible runtime in priority order:
-     1. `onnx-community/yolov10s` (`webgpu` / `fp32`) — high-accuracy default on capable WebGPU devices
-     2. `onnx-community/yolov10n` (`webgpu` / `fp32`) — lightweight WebGPU fallback
-     3. `onnx-community/yolov10n` (`wasm` / `fp32`) — single-threaded worker-proxied WASM
-     4. `onnx-community/yolov10n` (`wasm` / `q8`) — quantized WASM fallback
-   - A `640 × 640` warm-up pass compiles shaders/kernels before the first real frame is processed.
+#### 2. Hardware Probing & Automatic Model Selection
+- `loadDetector()` inspects `navigator.gpu`, `navigator.deviceMemory`, and `navigator.hardwareConcurrency` and attempts backends in descending order of accuracy and speed:
+  1. **`onnx-community/yolov10s`** (`webgpu`, `fp32`) — selected on capable WebGPU machines.
+  2. **`onnx-community/yolov10n`** (`webgpu`, `fp32`) — selected on lighter WebGPU devices.
+  3. **`onnx-community/yolov10n`** (`wasm`, `fp32`) — worker-proxied single-threaded WebAssembly fallback.
+  4. **`onnx-community/yolov10n`** (`wasm`, `q8`) — quantized WebAssembly fallback.
+- A `640 × 640` warm-up pass runs immediately after load so GPU shaders / WASM kernels are compiled before frame 1.
 
-3. **Frame Sampling & Detection**
-   - **Uploaded / Recorded Clips (`/track`):** A hidden `<video>` element seeks through the clip (up to 240 sampled frames on WebGPU at `0.2s+` intervals, or up to 60 frames on WASM at `0.5s+` intervals), draws each frame onto a reusable offscreen `<canvas>`, and runs `detector.detect()`.
-   - **Live Camera (`/live`):** Runs two decoupled loops — a `requestAnimationFrame` render loop for smooth `30 FPS` canvas compositing + box interpolation, and an async inference loop that feeds downscaled frames without blocking the UI thread.
+#### 3. Frame Extraction & Inference
+- **Uploaded / Recorded Videos (`/track`):** A hidden `<video>` element seeks sequentially across calculated timestamps and draws each frame onto a single reusable offscreen `<canvas>` (avoiding per-frame allocations).
+- **Live Camera (`/live`):** Two independent loops prevent UI stutter:
+  - **Render Loop (`requestAnimationFrame`):** Draws camera frames and eases bounding boxes smoothly toward the latest target coordinates.
+  - **Inference Loop (`async`):** Captures downscaled frames onto a reusable offscreen canvas and updates tracked targets continuously.
 
-4. **IoU Tracking & Stabilization**
-   - Raw frame detections are passed to `Tracker.update()`:
-     - Computes pairwise **Intersection over Union (IoU)** between active tracks and incoming detections and matches pairs greedily from highest IoU downward.
-     - Smooths bounding box coordinates and confidence scores across frames (`alpha` smoothing factor).
-     - Maintains a rolling label vote window (`majority()`) so transient misclassifications do not flicker on screen.
-     - Coasts briefly across missed frames (`maxMisses`) before retiring exited objects.
+#### 4. IoU Tracking & Stabilization (`src/lib/tracker.ts`)
+- **IoU Association:** Matches incoming detections to existing tracks greedily by highest Intersection over Union (`iouThreshold`).
+- **Coordinate & Confidence Smoothing:** Blends bounding boxes (`alpha`) and confidence scores (`0.6 * prev + 0.4 * curr`) to eliminate box jitter.
+- **Majority Label Voting:** Stores a sliding vote window (`voteWindow`) per track so labels remain stable even if a single frame misclassifies an object.
+- **Dropout Coasting:** Keeps tracks alive briefly (`maxMisses`) during short occlusions before retiring exited objects.
 
-5. **Synchronized Review & Export**
-   - On `/track`, `detectionsAt(results, currentTime)` linearly interpolates bounding boxes between the two nearest sampled timestamps by track ID for smooth playback over the video.
-   - Export structured detections as **JSON** or composite the video + bounding box overlay into a downloadable **WEBM** file.
+#### 5. Review, Interpolation & Export
+- On `/track`, `detectionsAt(results, video.currentTime)` linearly interpolates bounding box coordinates between neighboring sampled timestamps by track ID.
+- Users can compare **01 · Original** and **02 · Tracked** side-by-side, inspect per-class counts, and export either a composited **WEBM** video or a structured **JSON** report (`_tracks.json`).
 
 ### Processing Stages on `/track`
 
-| Stage | Indicator | Description |
+| Stage | Indicator | What Happens |
 | :--- | :--- | :--- |
-| **01 · Loading model** | Progress ring (`0–100%`) | Downloads/loads the YOLOv10 ONNX weights and processor from cache or Hugging Face Hub. |
-| **02 · Analyzing frames** | Progress ring (`0–100%`) | Seeks through sampled video frames, runs object detection, and updates track IDs. |
-| **03 · Framing detections** | Progress ring (`0–100%`) | Finalizes cached frame-by-frame detection tracks and prepares overlay synchronization. |
-| **04 · Tracking successful** | Completion check | Unlocks the dual-player review workspace and export controls. |
+| **01 · Loading model** | Progress ring (`0–100%`) | Fetches or loads cached YOLOv10 ONNX weights and runs the warm-up pass. |
+| **02 · Analyzing frames** | Progress ring (`0–100%`) | Seeks through sampled timestamps, detects objects, and assigns persistent track IDs. |
+| **03 · Framing detections** | Progress ring (`0–100%`) | Finalizes the cached frame-by-frame track timeline for smooth playback interpolation. |
+| **04 · Tracking successful** | Completion check | Unlocks the side-by-side comparison workspace and download buttons. |
 
 ---
 
@@ -278,41 +307,28 @@ rekor-os/
 
 ## FAQ
 
-<details>
-<summary><strong>1. What objects can Rekor/OS detect?</strong></summary>
+### 1. What kinds of objects can Rekor/OS detect?
+**Answer:** Rekor/OS uses YOLOv10 ONNX models (`yolov10s` and `yolov10n`) trained on the **COCO dataset**, enabling detection across **80 common object classes** including people, cars, trucks, buses, motorcycles, bicycles, animals (dogs, cats, birds), and everyday items.
 
-Rekor/OS uses YOLOv10 models trained on the **COCO dataset**, supporting **80 common object categories** including people, cars, trucks, buses, motorcycles, bicycles, animals, and everyday objects.
+### 2. Does Rekor/OS upload my videos or camera stream to a server?
+**Answer:** No. All video decoding, frame sampling, AI inference, and IoU tracking run **100% locally inside your browser**. No footage, frames, or detection reports are uploaded to any backend server. Closing or refreshing the tab clears all in-memory session files.
 
-</details>
+### 3. Do I need a dedicated GPU or CUDA setup?
+**Answer:** No. Rekor/OS requires zero driver or CUDA installation. If your browser supports **WebGPU**, it automatically accelerates inference on your GPU; otherwise, it falls back seamlessly to **WebAssembly (WASM)** on your CPU.
 
-<details>
-<summary><strong>2. Does Rekor/OS upload my videos or camera feed to a server?</strong></summary>
+### 4. Does it require an internet connection?
+**Answer:** An internet connection is only needed the **first time** you load the detector so your browser can download the YOLOv10 ONNX model files via Transformers.js. Once downloaded, the weights are stored in browser cache (`env.useBrowserCache = true`) for much faster subsequent loads.
 
-No. All video processing and AI inference run locally inside your browser using WebGPU or WebAssembly. The only network request required is downloading the ONNX model files on first load (which are then cached by your browser).
+### 5. Which video formats and file sizes are supported?
+**Answer:** The uploader accepts browser-playable video formats such as **MP4**, **MOV**, and **WEBM**, with a listed maximum file size of **500 MB**. Clips recorded directly via `/record` are captured as **WEBM**.
 
-</details>
+### 6. What export formats are available?
+**Answer:**
+- **Tracking Workspace (`/track`):** Export an annotated **WEBM** video (original footage composited with bounding boxes and labels) and a structured **JSON** report (`_tracks.json`) containing per-timestamp bounding boxes, labels, confidence scores, and track IDs.
+- **Live Camera (`/live`):** Capture an annotated **PNG** still frame or record and download an annotated **WEBM** clip.
 
-<details>
-<summary><strong>3. Do I need a dedicated GPU to use this app?</strong></summary>
-
-No. If your browser supports WebGPU, Rekor/OS automatically uses GPU acceleration (`yolov10s` or `yolov10n`). If WebGPU is unavailable, it automatically falls back to WebAssembly (`wasm`) so it still runs on standard CPUs.
-
-</details>
-
-<details>
-<summary><strong>4. What export formats are supported?</strong></summary>
-
-- **Tracking Workspace (`/track`):** Annotated video (**WEBM**) and structured frame-by-frame detections (**JSON**).
-- **Live Camera (`/live`):** Annotated still image (**PNG**) and recorded feed (**WEBM**).
-
-</details>
-
-<details>
-<summary><strong>5. Why might some fast-moving or tiny objects be missed or lose their tracking ID?</strong></summary>
-
-Detection and tracking depend on lighting, motion blur, resolution, occlusion, and COCO training classes. Because the tracker associates objects between sampled frames using IoU overlap, rapid movement or full occlusion can cause a new track ID to be assigned when the object reappears.
-
-</details>
+### 7. Why are some fast-moving or tiny objects missed, or why can a tracking ID reset?
+**Answer:** Detection accuracy depends on lighting, motion blur, resolution, occlusion, and whether the object belongs to one of the 80 COCO classes. Because tracking links detections across sampled frames via IoU bounding-box overlap, heavy occlusion, rapid camera movement, or an object leaving and re-entering the frame can cause a new track ID to be assigned. Treat outputs as confidence-scored model predictions rather than absolute ground truth.
 
 ---
 
